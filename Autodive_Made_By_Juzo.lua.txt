@@ -1,0 +1,490 @@
+-- DECENT SUPREMA V8.6.lua
+-- long shot delay: fires performDive after (dist/speed * LONG_DELAY_SCALE) seconds
+-- so far slow shots wait longer, close fast shots fire immediately
+-- everything else identical to V8.5
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+local GOAL_WIDTH          = 48
+local GOAL_HEIGHT         = 31
+local MIN_SHOT_SPEED      = 18
+local AIR_SHOT_THRESHOLD  = 4.1
+
+local DIVE_COOLDOWN       = 2.4
+local lastDive            = 0
+
+local DIVE_SPEED     = 64.9
+local DECEL_VAL      = 37
+
+local GROUND_VERTICAL = 33
+local GROUND_GRAVITY  = 130
+
+local AIR_DIVE_MIN   = 75
+local AIR_DIVE_MAX   = 87.0
+local AIR_GRAVITY    = 300
+
+local NUDGE_DURATION = 0.55
+
+local REACTION_DELAY_TIME = 0.55
+local SLOW_DELAY_SPEED    = 50
+local SLOW_TRIGGER_EXTRA  = 1.5
+
+local FAST_SHOT_BONUS_SPEED = 50
+local FAST_SHOT_BONUS       = 0.25
+
+local FAR_LEAD_START      = 0.7
+local FAR_LEAD_RATE       = 0.35
+local FAR_LEAD_MAX        = 0.55
+local FAR_LEAD_MIN_SPEED  = 42
+
+local PREDICT_MIN         = 0.05
+local PREDICT_MAX         = 0.60
+
+-- ── long shot delay ──────────────────────────────────────────
+-- delay = (dist / speed) * LONG_DELAY_SCALE, clamped to MAX
+-- LONG_DELAY_SCALE: tune up to fire later, down to fire sooner
+-- only applies when dist > LONG_SHOT_MIN_DIST
+-- set LONG_DELAY_SCALE = 0 to disable entirely
+local LONG_SHOT_MIN_DIST  = 40     -- studs — closer than this = no delay
+local LONG_DELAY_SCALE    = 0.18   -- multiplier on dist/speed ratio
+local LONG_DELAY_MAX      = 0.55   -- hard cap so it never waits too long
+
+-- ── curve detection ──────────────────────────────────────────
+local CURVE_Y_THRESHOLD  = 8.0
+local CURVE_SCALE        = 0.018
+local CURVE_LOOKAHEAD    = 0.35
+
+local PIN_VELOCITY         = 240
+local AIR_PIN_VELOCITY     = 340
+local LAND_PULL_VELOCITY   = 42
+local LAND_PULL_DURATION   = 0.35
+
+local GRAB_RANGE           = 6.0
+local REL_VEL_MAX          = 25
+local DIVE_DEFER_WINDOW    = 1.2
+local POSSESSION_LOSS_GRACE = 0.20
+local AIRBORNE_STICKY      = 0.30
+local HORIZ_WALK_LIMIT     = 24
+
+local REL_VEL_Z_MIN      = 1.5
+local POSSESSION_PIN_NAME = "PossessionPin"
+
+local function log(_) end
+local function dbg(_) end
+
+local KnitServices  = ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Knit"):WaitForChild("Services")
+local BallService   = KnitServices:WaitForChild("BallService")
+local DiveRemote    = BallService:WaitForChild("RE"):WaitForChild("Dive")
+local StaminaRemote = KnitServices:WaitForChild("StaminaService"):WaitForChild("RE"):WaitForChild("DecreaseStamina")
+local MovementAnims = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("ReplicatedAnims"):WaitForChild("Movement")
+
+local humanoid, rootPart
+local connections    = {}
+local fHeld, zHeld, xHeld = false, false, false
+local activeDiveConn = nil
+local diveQueued     = false   -- prevents double-queue on same shot
+
+local possessionBV       = nil
+local wasPossessing      = false
+local lastDiveActivity   = 0
+local lastPossessedTime  = 0
+local lastAirborneTime   = 0
+
+local function getBall()
+    local f = workspace:FindFirstChild("Football")
+    if f then
+        local h = f:FindFirstChild("Hitbox")
+        if h then return h end
+        local b = f:FindFirstChild("BALL")
+        if b then return b end
+    end
+    return nil
+end
+
+local function getCurveAdjustedX(ball, rawX, timeToImpact)
+    local omega  = ball.AssemblyAngularVelocity
+    local omegaY = omega.Y
+    if math.abs(omegaY) < CURVE_Y_THRESHOLD then return rawX, false end
+    local vel     = ball.AssemblyLinearVelocity
+    local speed   = vel.Magnitude
+    local lookAhead   = math.min(timeToImpact, CURVE_LOOKAHEAD)
+    local lateralDrift = omegaY * CURVE_SCALE * speed * lookAhead
+    return rawX + lateralDrift, true
+end
+
+local function getPossessionOwner(ball)
+    if not ball then return nil, "no-ball" end
+    if ball:IsA("BasePart") then
+        local netOwner = ball:GetNetworkOwner()
+        if netOwner then return netOwner, "netowner" end
+    end
+    if rootPart and ball:IsA("BasePart") then
+        local d      = (ball.Position - rootPart.Position).Magnitude
+        local relVel = (ball.AssemblyLinearVelocity - rootPart.AssemblyLinearVelocity).Magnitude
+        if d < GRAB_RANGE and relVel < REL_VEL_MAX then
+            return LocalPlayer, string.format("prox:%.1f/%.1f", d, relVel)
+        end
+        return nil, string.format("far:%.1f/%.1f", d, relVel)
+    end
+    return nil, "none"
+end
+
+local function diveInProgress()
+    if not rootPart then return false end
+    for _, c in ipairs(rootPart:GetChildren()) do
+        if c.Name ~= POSSESSION_PIN_NAME then
+            if c:IsA("BodyVelocity") or c:IsA("BodyGyro") or c:IsA("BodyPosition") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function releasePossessionPin()
+    if possessionBV then possessionBV:Destroy(); possessionBV = nil end
+end
+
+local function createPossessionPin()
+    local bv = Instance.new("BodyVelocity")
+    bv.Name     = POSSESSION_PIN_NAME
+    bv.MaxForce = Vector3.new(0, 1, 0) * 500000
+    bv.Parent   = rootPart
+    return bv
+end
+
+local function isBallHeadingIntoGoal(ball)
+    local vel = ball.AssemblyLinearVelocity
+    if vel.Magnitude < MIN_SHOT_SPEED then return false end
+    local relVel = rootPart.CFrame:VectorToObjectSpace(vel)
+    local relPos = rootPart.CFrame:PointToObjectSpace(ball.Position)
+    if relVel.Z <= REL_VEL_Z_MIN then return false end
+    local timeToGoal = math.abs(relPos.Z / relVel.Z)
+    if timeToGoal > 5.0 then return false end
+    local predictedX = relPos.X + (relVel.X * timeToGoal)
+    local predictedY = ball.Position.Y
+        + (vel.Y * timeToGoal)
+        + (0.5 * -workspace.Gravity * timeToGoal^2)
+    return math.abs(predictedX) < (GOAL_WIDTH / 2)
+        and predictedY > 0
+        and predictedY < GOAL_HEIGHT
+end
+
+local function applyLandingPull()
+    if not rootPart or not rootPart.Parent then return end
+    local landBV = Instance.new("BodyVelocity")
+    landBV.Name     = "LandingPull"
+    landBV.MaxForce = Vector3.new(0, 1, 0) * 500000
+    landBV.Velocity = Vector3.new(0, -LAND_PULL_VELOCITY, 0)
+    landBV.Parent   = rootPart
+    task.delay(LAND_PULL_DURATION, function()
+        if landBV and landBV.Parent then landBV:Destroy() end
+    end)
+end
+
+local function performDive(forcedDir, ball, timeToImpact)
+    if tick() < lastDive or not rootPart or not humanoid then return end
+    if not ball then ball = getBall() end
+    if not ball then return end
+
+    lastDive = tick() + DIVE_COOLDOWN
+
+    local vel        = ball.AssemblyLinearVelocity
+    local distToBall = (ball.Position - rootPart.Position):Dot(rootPart.CFrame.LookVector)
+    local pTime      = math.clamp(
+        math.abs(distToBall / math.max(vel.Magnitude, 1)),
+        PREDICT_MIN, PREDICT_MAX
+    )
+    local targetPos = ball.Position
+        + (vel * pTime)
+        + (0.5 * Vector3.new(0, -workspace.Gravity, 0) * pTime^2)
+
+    local currentRelY   = ball.Position.Y - rootPart.Position.Y
+    local predictedRelY = targetPos.Y     - rootPart.Position.Y
+    local isAirShot     = (predictedRelY > AIR_SHOT_THRESHOLD) or (currentRelY > AIR_SHOT_THRESHOLD)
+
+    local rel    = rootPart.CFrame:PointToObjectSpace(targetPos)
+    local tti    = timeToImpact or math.abs(
+        rootPart.CFrame:PointToObjectSpace(ball.Position).Z
+        / math.max(math.abs(rootPart.CFrame:VectorToObjectSpace(vel).Z), 0.1)
+    )
+    local finalX, _ = getCurveAdjustedX(ball, rel.X, tti)
+
+    local animName, dirKey, velX
+    if forcedDir == "l" then
+        animName, dirKey, velX = "DiveL", "l", -DIVE_SPEED
+    elseif forcedDir == "r" then
+        animName, dirKey, velX = "DiveR", "r",  DIVE_SPEED
+    elseif forcedDir == "f" then
+        animName, dirKey, velX = "DiveF", "f",  0
+    else
+        if finalX > 0 then
+            animName, dirKey, velX = "DiveR", "r",  DIVE_SPEED
+        else
+            animName, dirKey, velX = "DiveL", "l", -DIVE_SPEED
+        end
+    end
+
+    local diveVertical, currentGravity
+    if isAirShot then
+        diveVertical   = math.clamp(
+            AIR_DIVE_MIN + (math.max(currentRelY, predictedRelY) * 2.5),
+            AIR_DIVE_MIN, AIR_DIVE_MAX
+        )
+        currentGravity = AIR_GRAVITY
+    else
+        diveVertical   = GROUND_VERTICAL
+        currentGravity = GROUND_GRAVITY
+    end
+
+    pcall(function() StaminaRemote:FireServer(10) end)
+    pcall(function() DiveRemote:FireServer(targetPos, pTime, dirKey) end)
+
+    local animObj = MovementAnims:FindFirstChild(animName)
+    if animObj then
+        local track = humanoid:LoadAnimation(animObj)
+        track.Priority = Enum.AnimationPriority.Action3
+        track:Play(0, 1, 1.35)
+    end
+
+    humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+    humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+
+    if activeDiveConn then activeDiveConn:Disconnect(); activeDiveConn = nil end
+
+    local bv = Instance.new("BodyVelocity")
+    bv.MaxForce = Vector3.new(1, 1, 1) * 500000
+    bv.Parent   = rootPart
+
+    local startTime   = tick()
+    local currentVelX = velX
+    local currentVelV = diveVertical
+
+    activeDiveConn = RunService.Heartbeat:Connect(function(dt)
+        if not rootPart or not bv or not bv.Parent then
+            if activeDiveConn then activeDiveConn:Disconnect(); activeDiveConn = nil end
+            return
+        end
+
+        local elapsed = tick() - startTime
+
+        if elapsed > NUDGE_DURATION then
+            bv:Destroy()
+            if rootPart then
+                local v = rootPart.AssemblyLinearVelocity
+                rootPart.AssemblyLinearVelocity =
+                    Vector3.new(v.X * 0.25, math.min(v.Y, -14), v.Z * 0.25)
+            end
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+            applyLandingPull()
+            activeDiveConn:Disconnect()
+            activeDiveConn = nil
+            return
+        end
+
+        local worldMove = rootPart.CFrame:VectorToWorldSpace(Vector3.new(currentVelX, 0, 0))
+        bv.Velocity = worldMove + Vector3.new(0, currentVelV, 0)
+
+        if elapsed > 0.08 then
+            currentVelX = currentVelX - (dt * (currentVelX > 0 and DECEL_VAL or -DECEL_VAL))
+        end
+
+        local descentBoost = 0
+        local timeLeft = NUDGE_DURATION - elapsed
+        if timeLeft < 0.20 then
+            descentBoost = (0.20 - timeLeft) * 180
+        end
+
+        currentVelV = currentVelV - (dt * (currentGravity + descentBoost))
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- QUEUED DIVE — calculates delay from dist/speed, waits, then fires
+-- diveQueued flag prevents double-firing on same shot
+--------------------------------------------------------------------------------
+local function queueDive(forcedDir, ball, timeToImpact, dist, speed)
+    if diveQueued then return end
+    if tick() < lastDive then return end
+
+    local delay = 0
+    if dist > LONG_SHOT_MIN_DIST then
+        -- dist/speed gives time-in-flight ratio — scale it down to a small wait
+        local ratio = dist / math.max(speed, 1)
+        delay = math.clamp(ratio * LONG_DELAY_SCALE, 0, LONG_DELAY_MAX)
+    end
+
+    diveQueued = true
+
+    if delay <= 0.01 then
+        diveQueued = false
+        performDive(forcedDir, ball, timeToImpact)
+    else
+        task.delay(delay, function()
+            diveQueued = false
+            performDive(forcedDir, ball, timeToImpact)
+        end)
+    end
+end
+
+local function setup()
+    local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    humanoid   = char:WaitForChild("Humanoid")
+    rootPart   = char:WaitForChild("HumanoidRootPart")
+end
+setup()
+
+connections.CharacterAdded = LocalPlayer.CharacterAdded:Connect(function()
+    releasePossessionPin(); wasPossessing = false; diveQueued = false; setup()
+end)
+
+local function handleKeyBind(actionName, inputState, _)
+    local isPressed = (inputState == Enum.UserInputState.Begin)
+    if actionName == "DiveLeftKey"  then zHeld = isPressed; return Enum.ContextActionResult.Sink end
+    if actionName == "DiveRightKey" then xHeld = isPressed; return Enum.ContextActionResult.Sink end
+    return Enum.ContextActionResult.Pass
+end
+
+ContextActionService:BindAction("DiveLeftKey",  handleKeyBind, false, Enum.KeyCode.Z)
+ContextActionService:BindAction("DiveRightKey", handleKeyBind, false, Enum.KeyCode.X)
+
+connections.InputBegan = UserInputService.InputBegan:Connect(function(input, gp)
+    if input.KeyCode == Enum.KeyCode.Seven or input.KeyCode == Enum.KeyCode.KeypadSeven then
+        if activeDiveConn then activeDiveConn:Disconnect(); activeDiveConn = nil end
+        releasePossessionPin()
+        for _, c in pairs(connections) do c:Disconnect() end
+        table.clear(connections)
+        ContextActionService:UnbindAction("DiveLeftKey")
+        ContextActionService:UnbindAction("DiveRightKey")
+        fHeld, zHeld, xHeld = false, false, false
+        wasPossessing = false
+        diveQueued    = false
+        return
+    end
+    if gp then return end
+    if input.KeyCode == Enum.KeyCode.F then fHeld = true end
+end)
+
+connections.InputEnded = UserInputService.InputEnded:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.F then fHeld = false end
+end)
+
+connections.PossessionWatcher = RunService.Heartbeat:Connect(function()
+    if not rootPart or not rootPart.Parent then
+        releasePossessionPin(); wasPossessing = false; return
+    end
+
+    local rawAirborne = humanoid and humanoid.FloorMaterial == Enum.Material.Air
+    if rawAirborne then lastAirborneTime = tick() end
+    local iAmAirborne = rawAirborne or (tick() - lastAirborneTime < AIRBORNE_STICKY)
+
+    if diveInProgress() then
+        lastDiveActivity = tick(); releasePossessionPin(); wasPossessing = false; return
+    end
+
+    if tick() - lastDiveActivity < DIVE_DEFER_WINDOW and not iAmAirborne then return end
+
+    local ball          = getBall()
+    local owner, signal = getPossessionOwner(ball)
+    local rawHaveIt     = (owner == LocalPlayer)
+
+    if rawHaveIt then lastPossessedTime = tick() end
+
+    local stillHeld = (tick() - lastPossessedTime < POSSESSION_LOSS_GRACE)
+    local iHaveIt   = rawHaveIt or (wasPossessing and stillHeld)
+
+    if iHaveIt and not wasPossessing then
+        releasePossessionPin(); possessionBV = createPossessionPin()
+    end
+    if iHaveIt and possessionBV and not possessionBV.Parent then
+        possessionBV = createPossessionPin()
+    end
+    if iHaveIt and not possessionBV then
+        possessionBV = createPossessionPin()
+    end
+    if not iHaveIt and wasPossessing then releasePossessionPin() end
+
+    if possessionBV and possessionBV.Parent then
+        local pinSpeed = iAmAirborne and AIR_PIN_VELOCITY or PIN_VELOCITY
+        possessionBV.Velocity = Vector3.new(0, -pinSpeed, 0)
+
+        local v = rootPart.AssemblyLinearVelocity
+        local vy = v.Y
+        if vy > 0 then vy = 0 end
+
+        local horizVec = Vector3.new(v.X, 0, v.Z)
+        local horizMag = horizVec.Magnitude
+        local newX, newZ = v.X, v.Z
+        if horizMag > HORIZ_WALK_LIMIT then
+            local scale = HORIZ_WALK_LIMIT / horizMag
+            newX, newZ = v.X * scale, v.Z * scale
+        end
+
+        rootPart.AssemblyLinearVelocity = Vector3.new(newX, vy, newZ)
+    end
+
+    wasPossessing = iHaveIt
+end)
+
+connections.RenderStepped = RunService.RenderStepped:Connect(function()
+    if not (fHeld or zHeld or xHeld) or not rootPart then return end
+
+    local ball = getBall()
+    if not ball then return end
+
+    local vel    = ball.AssemblyLinearVelocity
+    local relVel = rootPart.CFrame:VectorToObjectSpace(vel)
+    local relPos = rootPart.CFrame:PointToObjectSpace(ball.Position)
+    local speed  = vel.Magnitude
+
+    if speed < MIN_SHOT_SPEED then return end
+    if relVel.Z <= REL_VEL_Z_MIN then return end
+
+    local timeToImpact = math.abs(relPos.Z / relVel.Z)
+    local dist         = (ball.Position - rootPart.Position).Magnitude
+
+    local triggerWindow = REACTION_DELAY_TIME
+
+    if speed < SLOW_DELAY_SPEED then
+        local slowFactor = (SLOW_DELAY_SPEED - speed) / SLOW_DELAY_SPEED
+        triggerWindow = triggerWindow + (slowFactor * SLOW_TRIGGER_EXTRA)
+    end
+
+    if speed >= FAST_SHOT_BONUS_SPEED then
+        triggerWindow = triggerWindow + FAST_SHOT_BONUS
+    end
+
+    if timeToImpact > FAR_LEAD_START and speed >= FAR_LEAD_MIN_SPEED then
+        local farLead = math.min(
+            (timeToImpact - FAR_LEAD_START) * FAR_LEAD_RATE,
+            FAR_LEAD_MAX
+        )
+        triggerWindow = triggerWindow + farLead
+    end
+
+    if timeToImpact <= triggerWindow and isBallHeadingIntoGoal(ball) then
+        local distToBall = (ball.Position - rootPart.Position):Dot(rootPart.CFrame.LookVector)
+        local pTime = math.clamp(
+            math.abs(distToBall / math.max(speed, 1)),
+            PREDICT_MIN, PREDICT_MAX
+        )
+        local target = ball.Position
+            + (vel * pTime)
+            + (0.5 * Vector3.new(0, -workspace.Gravity, 0) * pTime^2)
+        local rel    = rootPart.CFrame:PointToObjectSpace(target)
+        local finalX, _ = getCurveAdjustedX(ball, rel.X, timeToImpact)
+
+        if fHeld then
+            queueDive(nil, ball, timeToImpact, dist, speed)
+        elseif zHeld and finalX < 0 then
+            queueDive("l", ball, timeToImpact, dist, speed)
+        elseif xHeld and finalX > 0 then
+            queueDive("r", ball, timeToImpact, dist, speed)
+        end
+    end
+end)
